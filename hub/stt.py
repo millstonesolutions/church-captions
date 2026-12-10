@@ -26,9 +26,13 @@ import webrtcvad
 STOCK_HALLUCINATIONS = {"thank you", "thank you.", "thanks for watching", "thanks for watching!", "you",
                         "bye", "bye.", "so", "okay", "amen", "please subscribe", "subtitles by the amara.org community"}
 
+# Serialises every PortAudio call that reads or rebuilds the device list (see _rescan_devices).
+_PA_LOCK = threading.RLock()
+
 SAMPLE_RATE = 16000
 FRAME_MS = 30
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
+MAX_BACKLOG_S = 8      # further behind the room than this and we drop the queue to catch up
 
 
 class Transcriber:
@@ -42,6 +46,7 @@ class Transcriber:
         self.speaking = False
         self.last_error = ""
         self.dropped = 0                # segments rejected as likely hallucinations
+        self.skipped_s = 0.0            # audio thrown away to catch up after falling behind
         self._q: queue.Queue = queue.Queue()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -54,10 +59,30 @@ class Transcriber:
     # ---------- devices ----------
     def list_devices(self):
         out = []
-        for i, d in enumerate(sd.query_devices()):
+        with _PA_LOCK:
+            devices = list(sd.query_devices())
+        for i, d in enumerate(devices):
             if d["max_input_channels"] > 0:
                 out.append({"index": i, "name": d["name"], "channels": d["max_input_channels"]})
         return out
+
+    def _rescan_devices(self):
+        # PortAudio lists devices once, when it initialises. A hub left running for a week has
+        # the X32 unplugged and replugged under it, and opening the stale entry fails with
+        # "Internal PortAudio error -9986" (CoreAudio -10851). Re-initialise before each start;
+        # that is only safe with no stream open, so drop any half-opened one first. _PA_LOCK keeps
+        # the status poll (device_name, once a second) out of the gap between terminate and init.
+        with _PA_LOCK:
+            if self._stream is not None:
+                try:
+                    self._stream.close()
+                except Exception:
+                    pass
+                self._stream = None
+            try:
+                sd._terminate()
+            finally:
+                sd._initialize()
 
     def _device_index(self):
         want = self.audio_cfg.get("device")
@@ -72,8 +97,9 @@ class Transcriber:
 
     def device_name(self):
         try:
-            idx = self._device_index()
-            return sd.query_devices(idx if idx is not None else sd.default.device[0])["name"]
+            with _PA_LOCK:
+                idx = self._device_index()
+                return sd.query_devices(idx if idx is not None else sd.default.device[0])["name"]
         except Exception as e:
             return f"(error: {e})"
 
@@ -108,16 +134,25 @@ class Transcriber:
         return True
 
     def _transcribe(self, audio: np.ndarray) -> str:
+        t0 = time.time()
+        try:
+            return self._transcribe_inner(audio)
+        finally:
+            took = time.time() - t0
+            if took > 2.0:
+                print(f"[stt] slow decode: {took:.1f}s for {len(audio) / SAMPLE_RATE:.1f}s of audio")
+
+    def _transcribe_inner(self, audio: np.ndarray) -> str:
         kind, m = self._model
         prompt = (self.vocab.prompt() if self.vocab else "") or None
         if kind == "mlx":
             import mlx_whisper
             r = mlx_whisper.transcribe(audio, path_or_hf_repo=m, language="en",
-                                       initial_prompt=prompt, fp16=True,
+                                       initial_prompt=prompt, fp16=True, temperature=0.0,
                                        condition_on_previous_text=False)
             segs = r.get("segments", [])
         else:
-            out, _ = m.transcribe(audio, language="en", beam_size=1, vad_filter=False,
+            out, _ = m.transcribe(audio, language="en", beam_size=1, vad_filter=False, temperature=0.0,
                                   initial_prompt=prompt, condition_on_previous_text=False)
             segs = [{"text": x.text, "no_speech_prob": x.no_speech_prob, "avg_logprob": x.avg_logprob,
                      "compression_ratio": x.compression_ratio} for x in out]
@@ -140,16 +175,18 @@ class Transcriber:
         if self._model is None or self._model_key != (self.cfg.get("backend", "mlx"), self.cfg.get("model")):
             self._load_model()
         self._stop.clear()
-        idx = self._device_index()
         ch = int(self.audio_cfg.get("channel", 0))
 
         def cb(indata, frames, t, status):
             mono = indata[:, ch] if indata.ndim > 1 else indata[:, 0]
             self._q.put(mono.copy())
 
-        self._stream = sd.InputStream(device=idx, samplerate=SAMPLE_RATE, blocksize=FRAME_SAMPLES,
-                                      channels=ch + 1, dtype="float32", callback=cb)
-        self._stream.start()
+        with _PA_LOCK:
+            self._rescan_devices()
+            idx = self._device_index()
+            self._stream = sd.InputStream(device=idx, samplerate=SAMPLE_RATE, blocksize=FRAME_SAMPLES,
+                                          channels=ch + 1, dtype="float32", callback=cb)
+            self._stream.start()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
@@ -184,6 +221,20 @@ class Transcriber:
             except queue.Empty:
                 continue
             c = self.cfg  # re-read every frame so GUI changes apply live
+            # Transcribing happens on this thread, so audio queues up while the model is busy. If we
+            # have fallen far behind (music, a slow Mac), throw the stale audio away and rejoin the
+            # room - captions 20 s late are worse than a missed line.
+            backlog_s = self._q.qsize() * FRAME_MS / 1000
+            if backlog_s > MAX_BACKLOG_S:
+                while not self._q.empty():
+                    try:
+                        self._q.get_nowait()
+                    except queue.Empty:
+                        break
+                utter, silence_frames, voiced_frames = [], 0, 0
+                self.skipped_s += backlog_s
+                print(f"[stt] {backlog_s:.0f}s behind - skipped ahead to live audio")
+                continue
             gain = 10 ** (float(self.audio_cfg.get("gain_db", 0)) / 20)
             if gain != 1.0:
                 frame = frame * gain
@@ -220,7 +271,8 @@ class Transcriber:
                             self.vocab.observe(text)
                         self.on_segment(text, True)
                 utter, silence_frames, voiced_frames = [], 0, 0
-            elif time.time() - last_partial >= float(c.get("partial_interval_s", 1.0)) and dur >= 1.0:
+            elif (time.time() - last_partial >= float(c.get("partial_interval_s", 1.0)) and dur >= 1.0
+                  and backlog_s < 0.5):     # partials are a luxury: only when we are keeping up
                 last_partial = time.time()
                 text = self._transcribe(np.concatenate(utter))
                 if text:

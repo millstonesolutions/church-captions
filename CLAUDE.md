@@ -39,6 +39,14 @@ fed from an X32 over X-USB; developed on a MacBook Pro.
   don't string-match YAML list layout.
 - The hub was started as `.venv/bin/python hub/server.py` (relative), so `pkill -f church-captions/...`
   misses it. Stop it by port: `kill $(lsof -ti tcp:8787 -sTCP:LISTEN)`.
+- **PortAudio lists devices once, at init.** A hub left running for a week had the X32's USB card
+  replugged under it and every start failed with `PortAudioError ... [PaErrorCode -9986]` (CoreAudio
+  -10851 in the log). `start()` now re-initialises PortAudio first; `_PA_LOCK` keeps the once-a-second
+  status poll out of the terminate/initialize gap (without it: "PortAudio not initialized -10000").
+- **Capture and decode share one thread**, so audio queues while the model is busy. On music the meter
+  froze 4-7 s at a time and captions drifted behind the room. Decoding is pinned to `temperature=0.0`
+  (no fallback retries), partials are skipped while anything is queued, and past `MAX_BACKLOG_S` the
+  queue is dropped to rejoin live. `[stt] slow decode` / `skipped ahead` lines in `captions.log` say when.
 - Strictness labels: webrtcvad's default is 2, labelled "Normal". Don't relabel so the default reads as
   anything else — volunteers will "fix" it.
 - Reader theme lives on `<html>` (`:root.dark`), not `<body>` — on body only the bar changed colour
